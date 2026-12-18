@@ -22,6 +22,7 @@ import (
 	"github.com/coupergateway/couper/handler/throttle"
 	"github.com/coupergateway/couper/handler/transport"
 	"github.com/coupergateway/couper/handler/validation"
+	"github.com/coupergateway/couper/internal/circuitbreaker"
 )
 
 func NewBackend(ctx *hcl.EvalContext, body *hclsyntax.Body, log *logrus.Entry,
@@ -99,6 +100,17 @@ func newBackend(evalCtx *hcl.EvalContext, backendCtx *hclsyntax.Body, log *logru
 	}
 
 	options := &transport.BackendOptions{}
+	if beConf.CircuitBreaker != nil {
+		breakerConfig, codes, err := beConf.CircuitBreaker.Settings()
+		if err != nil {
+			return nil, err
+		}
+		options.CircuitBreaker, err = circuitbreaker.New(breakerConfig)
+		if err != nil {
+			return nil, err
+		}
+		options.CircuitBreakerErrorCodes = codes
+	}
 
 	opts, err := validation.NewOpenAPIOptions(beConf.OpenAPI)
 	if err != nil {

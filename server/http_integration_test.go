@@ -35,14 +35,17 @@ import (
 	logrustest "github.com/sirupsen/logrus/hooks/test"
 
 	ac "github.com/coupergateway/couper/accesscontrol"
+	"github.com/coupergateway/couper/cache"
 	"github.com/coupergateway/couper/command"
 	"github.com/coupergateway/couper/config"
 	"github.com/coupergateway/couper/config/configload"
 	"github.com/coupergateway/couper/config/env"
+	"github.com/coupergateway/couper/config/runtime"
 	"github.com/coupergateway/couper/errors"
 	"github.com/coupergateway/couper/internal/test"
 	"github.com/coupergateway/couper/logging"
 	"github.com/coupergateway/couper/oauth2"
+	"github.com/coupergateway/couper/server"
 )
 
 var (
@@ -212,6 +215,226 @@ func cleanup(shutdown func(), helper *test.Helper) {
 	if err != nil {
 		helper.Must(err)
 	}
+}
+
+func TestHTTPServer_BackendCircuitBreaker(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path == "/first" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if r.URL.Path == "/slow" {
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+
+	cfg := fmt.Sprintf(`
+server {
+  endpoint "/first" {
+    proxy {
+      backend = "shared"
+    }
+  }
+  endpoint "/second" {
+    proxy {
+      backend = "shared"
+    }
+  }
+  endpoint "/other" {
+    proxy {
+      backend = "other"
+    }
+  }
+  endpoint "/slow" {
+    proxy {
+      backend = "slow"
+    }
+  }
+}
+definitions {
+  backend "shared" {
+    origin = %q
+    set_response_status = 200
+    beta_circuit_breaker {
+      failure_threshold = 1
+      error_codes = [503]
+    }
+  }
+  backend "other" {
+    origin = %q
+    beta_circuit_breaker {}
+  }
+  backend "slow" {
+    origin = %q
+    timeout = "300ms"
+    beta_circuit_breaker {
+      failure_threshold = 1
+      error_codes = []
+    }
+  }
+}
+`, upstream.URL, upstream.URL, upstream.URL)
+	baseURL := newCircuitBreakerTestGateway(t, cfg)
+
+	client := newClient()
+	t.Cleanup(client.CloseIdleConnections)
+	for _, step := range []struct {
+		path   string
+		status int
+		calls  int32
+	}{
+		{"/first", http.StatusOK, 1},
+		{"/second", http.StatusServiceUnavailable, 1},
+		{"/other", http.StatusOK, 2},
+		{"/slow", http.StatusGatewayTimeout, 3},
+		{"/slow", http.StatusServiceUnavailable, 3},
+	} {
+		resp, err := client.Get(baseURL + step.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if got := calls.Load(); resp.StatusCode != step.status || got != step.calls {
+			t.Fatalf("%s: ожидается HTTP %d и %d вызовов backend, получено HTTP %d и %d вызовов",
+				step.path, step.status, step.calls, resp.StatusCode, got)
+		}
+	}
+}
+
+func TestHTTPServer_BackendCircuitBreakerHealthChecks(t *testing.T) {
+	var healthy, failRequests atomic.Bool
+	var traffic, checks atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			checks.Add(1)
+			if healthy.Load() {
+				w.WriteHeader(http.StatusNoContent)
+			} else {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+			return
+		}
+		traffic.Add(1)
+		if failRequests.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+
+	cfg := fmt.Sprintf(`
+server {
+  endpoint "/data" {
+    proxy {
+      backend = "with_health"
+    }
+    error_handler "backend_unhealthy" {
+      response {
+        status = 418
+      }
+    }
+  }
+}
+definitions {
+  backend "with_health" {
+    origin = %q
+    beta_health {
+      path = "/health"
+      interval = "100ms"
+      expected_status = [204]
+      failure_threshold = 1
+    }
+    beta_circuit_breaker {
+      failure_threshold = 1
+    }
+  }
+}
+`, upstream.URL)
+	baseURL := newCircuitBreakerTestGateway(t, cfg)
+
+	client := newClient()
+	t.Cleanup(client.CloseIdleConnections)
+	getStatus := func() int {
+		resp, err := client.Get(baseURL + "/data")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for checks.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if checks.Load() < 2 {
+		t.Fatal("Ожидалось не менее двух запросов health check")
+	}
+	if got := getStatus(); got != http.StatusTeapot || traffic.Load() != 0 {
+		t.Fatalf("Неисправный backend должен отклоняться health check без вызова backend: HTTP %d, вызовов %d", got, traffic.Load())
+	}
+
+	healthy.Store(true)
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		got := getStatus()
+		if got == http.StatusOK {
+			break
+		}
+		if got != http.StatusTeapot || time.Now().After(deadline) {
+			t.Fatalf("После восстановления ожидается HTTP 200, фактическое — %d", got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	failRequests.Store(true)
+	if got := getStatus(); got != http.StatusServiceUnavailable {
+		t.Fatalf("Ошибка backend: ожидается HTTP 503, фактическое — %d", got)
+	}
+
+	before := checks.Load()
+	deadline = time.Now().Add(5 * time.Second)
+	for checks.Load() <= before && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if checks.Load() <= before {
+		t.Fatal("Health check должен вызывать backend в состоянии Open")
+	}
+	if got := getStatus(); got != http.StatusServiceUnavailable || traffic.Load() != 2 {
+		t.Fatalf("Открытый breaker должен отклонять запросы: HTTP %d, вызовов %d", got, traffic.Load())
+	}
+}
+
+func newCircuitBreakerTestGateway(t *testing.T, cfg string) string {
+	t.Helper()
+	conf, err := configload.LoadBytes([]byte(cfg), "circuit-breaker.hcl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(conf.Context)
+	t.Cleanup(cancel)
+	conf.Context = ctx
+	conf.Settings.DefaultPort = 0
+	conf.Settings.BindAddresses = map[string]string{"127.0.0.1:0": "tcp4"}
+	log, _ := logrustest.NewNullLogger()
+	logger := log.WithContext(ctx)
+	hosts, err := runtime.NewServerConfiguration(conf, logger, cache.New(logger, ctx.Done()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway, err := server.New(ctx, ctx, logger, conf.Settings, &runtime.DefaultTimings, 0, hosts[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gateway.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = gateway.Close() })
+	return "http://" + gateway.Addr()
 }
 
 func TestHTTPServer_ServeHTTP(t *testing.T) {

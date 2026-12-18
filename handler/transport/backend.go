@@ -19,8 +19,8 @@ import (
 	"github.com/coupergateway/couper/eval"
 	"github.com/coupergateway/couper/eval/buffer"
 	"github.com/coupergateway/couper/eval/variables"
-	"github.com/coupergateway/couper/handler/throttle"
 	"github.com/coupergateway/couper/handler/validation"
+	"github.com/coupergateway/couper/internal/circuitbreaker"
 	"github.com/coupergateway/couper/internal/seetie"
 	"github.com/coupergateway/couper/logging"
 	"github.com/coupergateway/couper/server/writer"
@@ -39,18 +39,20 @@ var (
 )
 
 type Backend struct {
-	context             *hclsyntax.Body
-	healthInfo          *HealthInfo
-	healthyMu           sync.RWMutex
-	logEntry            *logrus.Entry
-	name                string
-	openAPIValidator    *validation.OpenAPI
-	requestAuthorizer   []RequestAuthorizer
-	transport           http.RoundTripper
-	transportConf       *Config
-	transportConfResult Config
-	transportOnce       sync.Once
-	upstreamLog         *logging.UpstreamLog
+	circuitBreaker           *circuitbreaker.Breaker
+	circuitBreakerErrorCodes []int
+	context                  *hclsyntax.Body
+	healthInfo               *HealthInfo
+	healthyMu                sync.RWMutex
+	logEntry                 *logrus.Entry
+	name                     string
+	openAPIValidator         *validation.OpenAPI
+	requestAuthorizer        []RequestAuthorizer
+	transport                http.RoundTripper
+	transportConf            *Config
+	transportConfResult      Config
+	transportOnce            sync.Once
+	upstreamLog              *logging.UpstreamLog
 }
 
 // NewBackend creates a new <*Backend> object by the given <*Config>.
@@ -76,6 +78,10 @@ func NewBackend(ctx *hclsyntax.Body, tc *Config, opts *BackendOptions, log *logr
 		requestAuthorizer: requestAuthorizer,
 		transportConf:     tc,
 	}
+	if opts != nil {
+		backend.circuitBreaker = opts.CircuitBreaker
+		backend.circuitBreakerErrorCodes = opts.CircuitBreakerErrorCodes
+	}
 
 	backend.upstreamLog = logging.NewUpstreamLog(backend.logEntry, backend, tc.NoProxyFromEnv)
 
@@ -89,12 +95,7 @@ func NewBackend(ctx *hclsyntax.Body, tc *Config, opts *BackendOptions, log *logr
 
 // initOnce ensures synced transport configuration. First request will setup the rate limits, origin, hostname and tls.
 func (b *Backend) initOnce(conf *Config) {
-	var innerTransport http.RoundTripper
-	if len(b.transportConf.Throttles) > 0 {
-		innerTransport = throttle.NewLimiter(NewTransport(conf, b.logEntry), b.transportConf.Throttles)
-	} else {
-		innerTransport = NewTransport(conf, b.logEntry)
-	}
+	innerTransport := newBackendTransport(NewTransport(conf, b.logEntry), b.transportConf.Throttles, b.circuitBreaker, b.circuitBreakerErrorCodes)
 	b.transport = telemetry.NewInstrumentedRoundTripper(innerTransport)
 
 	b.healthyMu.Lock()
@@ -284,6 +285,9 @@ func (b *Backend) openAPIValidate(req *http.Request, tc *Config, deadlineErr <-c
 
 func (b *Backend) innerRoundTrip(req *http.Request, tc *Config, deadlineErr <-chan error) (*http.Response, error) {
 	beresp, err := b.transport.RoundTrip(req)
+	if err == errCircuitBreakerRejected {
+		return nil, errCircuitBreakerRejected.Label(b.name)
+	}
 
 	if err != nil {
 		select {

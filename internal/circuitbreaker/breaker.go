@@ -24,8 +24,21 @@ type Config struct {
 }
 
 type Permit struct {
+	reservation *reservation
+}
+
+type permitState uint8
+
+const (
+	pending permitState = iota
+	started
+	finished
+)
+
+type reservation struct {
+	breaker    *Breaker
 	generation uint64
-	valid      bool
+	state      permitState
 }
 
 type Breaker struct {
@@ -62,27 +75,62 @@ func (b *Breaker) Allow() (Permit, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	before := b.core.State()
-	if before == HalfOpen && b.probesIssued >= b.maxProbes {
-		return Permit{}, false
+	state := b.core.State()
+	if state == Open {
+		if b.core.RemainingDelay() > 0 {
+			return Permit{}, false
+		}
+		b.core.HalfOpen()
+		state = b.updateGeneration(state)
 	}
-
-	allowed := b.core.TryAcquirePermit()
-	after := b.updateGeneration(before)
-	if !allowed {
-		return Permit{}, false
-	}
-	if after == HalfOpen {
+	if state == HalfOpen {
+		if b.probesIssued >= b.maxProbes {
+			return Permit{}, false
+		}
 		b.probesIssued++
 	}
-	return Permit{generation: b.generation, valid: true}, true
+	return Permit{reservation: &reservation{breaker: b, generation: b.generation}}, true
+}
+
+func (b *Breaker) Start(permit Permit) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	r := permit.reservation
+	if r == nil || r.breaker != b || r.generation != b.generation || r.state != pending {
+		return false
+	}
+	if !b.core.TryAcquirePermit() {
+		return false
+	}
+	r.state = started
+	return true
+}
+
+func (b *Breaker) Cancel(permit Permit) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	r := permit.reservation
+	if r == nil || r.breaker != b || r.state != pending {
+		return
+	}
+	r.state = finished
+	if r.generation == b.generation && b.core.State() == HalfOpen {
+		b.probesIssued--
+	}
 }
 
 func (b *Breaker) Complete(permit Permit, success bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if !permit.valid || permit.generation != b.generation {
+	r := permit.reservation
+	if r == nil || r.breaker != b || r.state != started {
+		return
+	}
+	r.state = finished
+	if r.generation != b.generation {
 		return
 	}
 
