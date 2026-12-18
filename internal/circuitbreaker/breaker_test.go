@@ -24,6 +24,9 @@ func TestOpensAfterThreeConsecutiveFailures(t *testing.T) {
 			t.Fatalf("Запрос №%d до достижения порога отказов: должен быть разрешён, фактически отклонён", i+1)
 		}
 
+		if !cb.Start(permit) {
+			t.Fatalf("Запрос №%d должен начаться, фактически отклонён", i+1)
+		}
 		cb.Complete(permit, false)
 
 		if got := cb.State(); got != want {
@@ -131,7 +134,14 @@ func TestConcurrentHalfOpenBudget(t *testing.T) {
 			t.Fatalf("При параллельных запросах в Half-Open ожидаемое количество разрешённых запросов — 3, фактическое — %d", got)
 		}
 		close(permits)
+		var started []Permit
 		for permit := range permits {
+			if !cb.Start(permit) {
+				t.Fatal("Разрешённый запрос должен начаться, фактически отклонён")
+			}
+			started = append(started, permit)
+		}
+		for _, permit := range started {
 			workers.Go(func() {
 				cb.Complete(permit, true)
 			})
@@ -224,6 +234,74 @@ func TestRepeatedReopeningAndRecovery(t *testing.T) {
 	})
 }
 
+func TestCancelReturnsOneHalfOpenReservation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cb := newTestBreaker(t)
+		trip(t, cb)
+		time.Sleep(time.Minute)
+		cancelled := reservePermit(t, cb)
+		reservePermit(t, cb)
+		reservePermit(t, cb)
+		assertRejected(t, cb)
+
+		runConcurrently(
+			func() { cb.Cancel(cancelled) },
+			func() { cb.Cancel(cancelled) },
+		)
+		if cb.Start(cancelled) {
+			t.Fatal("Отменённый запрос должен быть отклонён, фактически разрешён")
+		}
+		reservePermit(t, cb)
+		assertRejected(t, cb)
+		assertState(t, cb, HalfOpen)
+	})
+}
+
+func TestOldReservationCannotStartOrReturnNewGenerationBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cb := newTestBreaker(t)
+		trip(t, cb)
+		time.Sleep(time.Minute)
+		queued := reservePermit(t, cb)
+		cb.Complete(requirePermit(t, cb), false)
+		assertState(t, cb, Open)
+		if cb.Start(queued) {
+			t.Fatal("Запрос из очереди в состоянии Open должен быть отклонён, фактически разрешён")
+		}
+
+		time.Sleep(time.Minute)
+		for range 3 {
+			reservePermit(t, cb)
+		}
+		if cb.Start(queued) {
+			t.Fatal("Запрос предыдущего поколения должен быть отклонён, фактически разрешён")
+		}
+		cb.Cancel(queued)
+		assertRejected(t, cb)
+	})
+}
+
+func TestStartedRequestCannotBeCancelledOrCompletedTwice(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cb := newTestBreaker(t)
+		trip(t, cb)
+		time.Sleep(time.Minute)
+		first := requirePermit(t, cb)
+		second := requirePermit(t, cb)
+		requirePermit(t, cb)
+
+		runConcurrently(
+			func() { cb.Cancel(first) },
+			func() { cb.Complete(first, true) },
+			func() { cb.Complete(first, true) },
+		)
+		assertState(t, cb, HalfOpen)
+		assertRejected(t, cb)
+		cb.Complete(second, true)
+		assertState(t, cb, Closed)
+	})
+}
+
 func runConcurrently(operations ...func()) {
 	start := make(chan struct{})
 	var workers sync.WaitGroup
@@ -260,6 +338,15 @@ func trip(t *testing.T, cb *Breaker) {
 }
 
 func requirePermit(t *testing.T, cb *Breaker) Permit {
+	t.Helper()
+	permit := reservePermit(t, cb)
+	if !cb.Start(permit) {
+		t.Fatal("Разрешённый запрос должен начаться, фактически отклонён")
+	}
+	return permit
+}
+
+func reservePermit(t *testing.T, cb *Breaker) Permit {
 	t.Helper()
 	permit, ok := cb.Allow()
 	if !ok {
