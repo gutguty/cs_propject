@@ -19,6 +19,7 @@ import (
 	"github.com/coupergateway/couper/config/request"
 	"github.com/coupergateway/couper/errors"
 	"github.com/coupergateway/couper/handler/validation"
+	"github.com/coupergateway/couper/internal/circuitbreaker"
 	"github.com/coupergateway/couper/internal/seetie"
 	"github.com/coupergateway/couper/utils"
 )
@@ -296,4 +297,13 @@ func (u *UpstreamLog) Value() cty.Value {
 	}
 
 	return next.Value()
+}
+
+func (u *UpstreamLog) CircuitBreakerSnapshot() (string, circuitbreaker.Snapshot, bool) {
+	if backend, ok := u.next.(interface {
+		CircuitBreakerSnapshot() (string, circuitbreaker.Snapshot, bool)
+	}); ok {
+		return backend.CircuitBreakerSnapshot()
+	}
+	return "", circuitbreaker.Snapshot{}, false
 }

@@ -3,19 +3,85 @@ package transport
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/coupergateway/couper/config"
+	"github.com/coupergateway/couper/config/request"
 	coupererrors "github.com/coupergateway/couper/errors"
 	"github.com/coupergateway/couper/handler/throttle"
 	"github.com/coupergateway/couper/internal/circuitbreaker"
 	"github.com/sirupsen/logrus"
 )
+
+func TestCircuitBreakerTransportConnectTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		const origin = "127.0.0.1:8080"
+		upstream := newTransport(&Config{
+			BackendName: "test", Origin: origin, Hostname: origin, Scheme: "http", NoProxyFromEnv: true,
+		}, logrus.NewEntry(logrus.New()), func(ctx context.Context, _, _ string) (net.Conn, error) {
+			calls.Add(1)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		cb := newTransportBreaker(t, 1)
+		rt := newBackendTransport(upstream, nil, cb, nil)
+		ctx := context.WithValue(t.Context(), request.ConnectTimeout, time.Second)
+		start := time.Now()
+		_, err := rt.RoundTrip(httptest.NewRequestWithContext(ctx, http.MethodGet, "http://"+origin, nil))
+		if err == nil || time.Since(start) != time.Second || cb.State() != circuitbreaker.Open {
+			t.Fatalf("Таймаут подключения должен открыть breaker через 1s: ошибка %v, время %v, состояние %v", err, time.Since(start), cb.State())
+		}
+		_, err = rt.RoundTrip(httptest.NewRequestWithContext(ctx, http.MethodGet, "http://"+origin, nil))
+		if err != coupererrors.CircuitBreakerOpen || calls.Load() != 1 {
+			t.Fatalf("Второй запрос должен быть отклонён без подключения: ошибка %v, подключений %d", err, calls.Load())
+		}
+	})
+}
+
+func TestCircuitBreakerTransportBodyTimeoutInHalfOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cb := newTransportBreaker(t, 1)
+		permit, ok := cb.Allow()
+		if !ok || !cb.Start(permit) {
+			t.Fatal("Запрос должен быть разрешён, фактически отклонён")
+		}
+		cb.Complete(permit, false)
+		time.Sleep(time.Minute)
+
+		backend := &Backend{name: "test", circuitBreaker: cb}
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		backend.withTimeout(req, &Config{Timeout: time.Second})
+		upstream := roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("body"))}, nil
+		})
+		resp, err := newBackendTransport(upstream, nil, cb, nil).RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cb.State(); got != circuitbreaker.HalfOpen {
+			t.Fatalf("До завершения чтения ожидается Half-Open, фактическое состояние — %v", got)
+		}
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if err := resp.Body.Close(); err != nil {
+			t.Fatal(err)
+		}
+		got := cb.Snapshot()
+		if got.State != circuitbreaker.Open || got.Openings != 2 || got.Failures != 1 {
+			t.Fatalf("После таймаута и закрытия ожидаются Open, два открытия и одна ошибка, получено %+v", got)
+		}
+	})
+}
 
 func TestCircuitBreakerTransportResults(t *testing.T) {
 	cb := newTransportBreaker(t, 2)
@@ -45,7 +111,7 @@ func TestCircuitBreakerTransportResults(t *testing.T) {
 		}
 	}
 	_, err := rt.RoundTrip(httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != errCircuitBreakerRejected || calls != len(results) {
+	if err != coupererrors.CircuitBreakerOpen || calls != len(results) {
 		t.Fatalf("После двух отказов запрос должен быть отклонён без вызова backend: вызовов %d, ошибка %v", calls, err)
 	}
 }
@@ -77,7 +143,7 @@ func TestCircuitBreakerTransportRejectsQueuedOldGeneration(t *testing.T) {
 		if err := <-first; err != nil {
 			t.Fatalf("Первый запрос должен вернуть HTTP-ответ, получена ошибка %v", err)
 		}
-		if _, err := rt.RoundTrip(httptest.NewRequest(http.MethodGet, "/", nil)); err != errCircuitBreakerRejected {
+		if _, err := rt.RoundTrip(httptest.NewRequest(http.MethodGet, "/", nil)); err != coupererrors.CircuitBreakerOpen {
 			t.Errorf("При Open запрос должен отклоняться до очереди, получена ошибка %v", err)
 		}
 
@@ -87,7 +153,7 @@ func TestCircuitBreakerTransportRejectsQueuedOldGeneration(t *testing.T) {
 			t.Fatal("После таймаута ожидается Half-Open и разрешение нового поколения")
 		}
 		cb.Cancel(current)
-		if err := <-queued; err != errCircuitBreakerRejected {
+		if err := <-queued; err != coupererrors.CircuitBreakerOpen {
 			t.Errorf("Запрос старого поколения должен быть отклонён, получена ошибка %v", err)
 		}
 		if got := calls.Load(); got != 1 {

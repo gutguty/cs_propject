@@ -47,6 +47,19 @@ type Breaker struct {
 	maxProbes    int
 	probesIssued int
 	generation   uint64
+	failures     uint64
+	openings     uint64
+	stateSince   time.Time
+	timeInState  [3]time.Duration
+}
+
+type Snapshot struct {
+	State       State
+	Failures    uint64
+	Openings    uint64
+	ClosedFor   time.Duration
+	OpenFor     time.Duration
+	HalfOpenFor time.Duration
 }
 
 func New(cfg Config) (*Breaker, error) {
@@ -68,7 +81,7 @@ func New(cfg Config) (*Breaker, error) {
 		WithDelay(cfg.Timeout).
 		WithSuccessThresholdRatio(uint(cfg.SuccessThreshold), uint(cfg.HalfOpenMaxRequests)).
 		Build()
-	return &Breaker{core: core, maxProbes: cfg.HalfOpenMaxRequests}, nil
+	return &Breaker{core: core, maxProbes: cfg.HalfOpenMaxRequests, stateSince: time.Now()}, nil
 }
 
 func (b *Breaker) Allow() (Permit, bool) {
@@ -138,6 +151,7 @@ func (b *Breaker) Complete(permit Permit, success bool) {
 	if success {
 		b.core.RecordSuccess()
 	} else {
+		b.failures++
 		b.core.RecordFailure()
 		if before == HalfOpen && b.core.State() == HalfOpen {
 			b.core.Open()
@@ -152,9 +166,30 @@ func (b *Breaker) State() State {
 	return b.core.State()
 }
 
+func (b *Breaker) Snapshot() Snapshot {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	state := b.core.State()
+	durations := b.timeInState
+	durations[state] += time.Since(b.stateSince)
+	return Snapshot{
+		State: state, Failures: b.failures, Openings: b.openings,
+		ClosedFor: durations[Closed], OpenFor: durations[Open], HalfOpenFor: durations[HalfOpen],
+	}
+}
+
 func (b *Breaker) updateGeneration(before State) State {
 	after := b.core.State()
 	if after != before {
+		now := time.Now()
+		b.timeInState[before] += now.Sub(b.stateSince)
+		b.stateSince = now
+		if after == Open {
+			b.openings++
+		} else {
+			b.failures = 0
+		}
 		b.generation++
 		b.probesIssued = 0
 	}

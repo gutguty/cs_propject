@@ -1,86 +1,84 @@
 ---
-title: 'Errors'
-description: 'Handling different error types.'
+title: 'Ошибки'
+description: 'Обработка разных типов ошибок.'
 ---
 
-# Errors
+# Ошибки
 
-## Introduction
+## Введение
 
-Errors can occur in various places: due to invalid client requests or problems on the backend and network side.
-Couper specifies some generic error categories (like `configuration`, `server`, `backend` or `access_control`) to help you identify the occurring problems faster.
+Ошибки возникают из-за некорректных запросов клиента, проблем в сети или сбоев backend. Категории `configuration`, `server`, `backend` и `access_control` помогают определить источник проблемы.
 
-## Error messages
+## Сообщения об ошибка
 
-Error messages are only sent to the client as a summary.
-Detailed information is provided via log message. This way, all information can be viewed without accidentally revealing confidential information.
+Клиент получает краткое описание. Подробности записываются в журнал, чтобы не раскрывать клиенту конфиденциальные данные.
 
-## Access control `error_handler`
+## Обработчик ошибок контроля доступа
 
-Access control errors in particular require special handling, e.g. sending a specific response for missing login credentials.
-For this purpose every access control definition of `basic_auth`, `beta_authzen`, `jwt`, `oidc` or `saml2` can define one or multiple [`error_handler` blocks](/configuration/block/error_handler) with one or more defined error type labels listed below.
+В определениях `basic_auth`, `beta_authzen`, `jwt`, `oidc` и `saml2` можно указать один или несколько блоков [`error_handler`](/configuration/block/error_handler) и выбрать типы ошибок. Например, можно настроить отдельный ответ при отсутствии учётных данных.
 
-## Permissions related `error_handler`
+## Обработчик ошибок разрешений {#permissions-related-error_handler}
 
-Required permissions are configured for `api` or `endpoint` blocks. So errors caused by insufficient permissions can be handled at API or endpoint levels.
+Необходимые разрешения задаются в блоках `api` и `endpoint`. Ошибки из-за недостатка разрешений можно обработать на соответствующем уровне.
 
-## Endpoint related `error_handler`
+## Обработчик ошибок маршрута
 
-A [sequence](/configuration/block/endpoint#endpoint-sequence), a simple `request` or `proxy` error can be handled in combination with the `expected_status` attribute for `request`
-and `proxy` block definitions and an [`error_handler` block](/configuration/block/error_handler) with the [related](#endpoint-error-types) type label.
+Ошибка [последовательности](/configuration/block/endpoint#endpoint-sequence) или отдельного запроса из блока `request` либо `proxy` обрабатывается в блоке [`error_handler`](/configuration/block/error_handler) с [подходящим типом ошибки](#endpoint-error-types). Атрибут `expected_status` задаёт ожидаемые статусы ответа.
 
-## Error types
+## Типы ошибок
 
-All errors have a specific type. You can find it in the log field `error_type`. Furthermore, errors can be associated with a list of less specific types. Your error handlers will be evaluated from the most to the least specific one. Only the first matching error handler is executed.
+Тип ошибки указан в поле журнала `error_type`. Couper проверяет обработчики от наиболее конкретного типа к наиболее общему и выполняет первый подходящий.
 
-### Access control error types
+### Ошибки контроля доступа
 
-The following table documents error types that can be handled in the respective access control blocks (`basic_auth`, `beta_authzen`, `jwt`, `saml`, `beta_oauth2`, `oidc`):
+Эти типы можно обрабатывать в соответствующих блоках контроля доступа (`basic_auth`, `beta_authzen`, `jwt`, `saml`, `beta_oauth2`, `oidc`).
 
-| Type (and super types)                          | Description                                                                                                                  | Default handling                                                            |
-|:------------------------------------------------|:-----------------------------------------------------------------------------------------------------------------------------|:----------------------------------------------------------------------------|
-| `access_control`                                | Access control related errors.                                                                                               | Send error template with status `403`.                                      |
-| `authzen` (`access_control`)             | Couper got no decision, e.g. a callout failure, an error status of the authorization service, or a response without a `decision`. | Send error template with status `403`.                                      |
-| `authzen_invalid_credentials` (`authzen`) | The authorization service denied the request and sent a `www_authenticate` challenge in its response context.        | Send error template with status `401`.                                      |
-| `authzen_insufficient_permissions` (`authzen`) | The authorization service denied the request without a challenge.                                                | Send error template with status `403`.                                      |
-| `basic_auth` (`access_control`)                 | All `basic_auth` related errors, e.g. unknown user or wrong password.                                                        | Send error template with status `401` and `WWW-Authenticate: Basic` header. |
-| `basic_auth_credentials_missing` (`basic_auth`) | Client does not provide any credentials.                                                                                     | Send error template with status `401` and `WWW-Authenticate: Basic` header. |
-| `jwt` (`access_control`)                        | All `jwt` related errors.                                                                                                    | Send error template with status `401`.                                      |
-| `jwt_token_missing` (`jwt`)                     | No token provided with configured token source.                                                                              | Send error template with status `401`.                                      |
-| `jwt_token_expired` (`jwt`)                     | Given token is valid but expired.                                                                                            | Send error template with status `401`.                                      |
-| `jwt_token_inactive` (`jwt`)                    | Given token is valid but inactive (according to token introspection).                                                        | Send error template with status `401`.                                      |
-| `jwt_token_invalid` (`jwt`)                     | The token is syntactically not a JWT, or not sufficient, e.g. because required claims are missing or have unexpected values. | Send error template with status `401`.                                      |
-| `saml` (or `saml2`) (`access_control`)          | All `saml` related errors.                                                                                                   | Send error template with status `403`.                                      |
-| `oauth2` (`access_control`)                     | All `beta_oauth2`/`oidc` related errors.                                                                                     | Send error template with status `403`.                                      |
+| Тип и родительские типы | Описание | Обработка по умолчанию |
+|---|---|---|
+| `access_control` | Ошибка контроля доступа. | Ответ по шаблону ошибки со статусом `403`. |
+| `authzen` (`access_control`) | Couper не получил решения об авторизации. Вызов мог не удаться, сервис мог вернуть ошибку или ответ без поля `decision`. | Ответ по шаблону ошибки со статусом `403`. |
+| `authzen_invalid_credentials` (`authzen`) | Сервис авторизации отклонил запрос и вернул требование аутентификации `www_authenticate` в контексте ответа. | Ответ по шаблону ошибки со статусом `401`. |
+| `authzen_insufficient_permissions` (`authzen`) | Сервис авторизации отклонил запрос без требования аутентификации. | Ответ по шаблону ошибки со статусом `403`. |
+| `basic_auth` (`access_control`) | Ошибка базовой аутентификации, например неверное имя пользователя или пароль. | Ответ по шаблону ошибки со статусом `401` и заголовком `WWW-Authenticate: Basic`. |
+| `basic_auth_credentials_missing` (`basic_auth`) | Клиент не передал учётные данные. | Ответ по шаблону ошибки со статусом `401` и заголовком `WWW-Authenticate: Basic`. |
+| `jwt` (`access_control`) | Ошибка проверки JWT. | Ответ по шаблону ошибки со статусом `401`. |
+| `jwt_token_missing` (`jwt`) | В настроенном источнике отсутствует токен. | Ответ по шаблону ошибки со статусом `401`. |
+| `jwt_token_expired` (`jwt`) | У действительного токена истёк срок действия. | Ответ по шаблону ошибки со статусом `401`. |
+| `jwt_token_inactive` (`jwt`) | Токен действителен, но проверка через introspection определила его как неактивный. | Ответ по шаблону ошибки со статусом `401`. |
+| `jwt_token_invalid` (`jwt`) | У токена неверный формат или отсутствуют обязательные поля, либо их значения не соответствуют требованиям. | Ответ по шаблону ошибки со статусом `401`. |
+| `saml` (or `saml2`) (`access_control`) | Ошибка SAML. | Ответ по шаблону ошибки со статусом `403`. |
+| `oauth2` (`access_control`) | Ошибка `beta_oauth2` или `oidc`. | Ответ по шаблону ошибки со статусом `403`. |
 
-### API error types
+### Ошибки API
 
-The following table documents error types that can be handled in `api` blocks:
+Эти типы можно обрабатывать в блоках `api`.
 
-| Type (and super types)                             | Description                                                                                             | Default handling                                                                                              |
-|:---------------------------------------------------|:--------------------------------------------------------------------------------------------------------|:--------------------------------------------------------------------------------------------------------------|
-| `backend`                                          | All catchable backend related errors.                                                                   | Send error template with status `502`.                                                                        |
-| `backend_openapi_validation` (`backend`)           | Backend request or response is invalid.                                                                 | Send error template with status code `400` for invalid backend request or `502` for invalid backend response. |
-| `backend_timeout` (`backend`)                      | A backend request timed out.                                                                            | Send error template with status `504`.                                                                        |
-| `backend_unhealthy` (`backend`)                    | A backend is unhealthy and will not send the request.                                                   | Send error template with status `502`.                                                                        |
-| `beta_backend_token_request` (`backend`)           | A token request for the backend has failed.                                                             | Send error template with status `502`.                                                                        |
-| `access_control`                                   | Access control related errors.                                                                          | Send error template with status `403`.                                                                        |
-| `insufficient_permissions` (`access_control`)      | The permission required for the requested operation is not in the permissions granted to the requester. | Send error template with status `403`.                                                                        |
+| Тип и родительские типы | Описание | Обработка по умолчанию |
+|---|---|---|
+| `backend` | Все ошибки backend, которые можно перехватить. | Ответ по шаблону ошибки со статусом `502`. |
+| `backend_openapi_validation` (`backend`) | Запрос к backend или ответ от него не прошёл проверку OpenAPI. | Ответ по шаблону ошибки со статусом `400` для некорректного запроса или `502` для некорректного ответа. |
+| `backend_timeout` (`backend`) | Истекло время ожидания запроса к backend. | Ответ по шаблону ошибки со статусом `504`. |
+| `backend_unhealthy` (`backend`) | Backend не прошёл проверку доступности. Couper не отправляет ему запрос. | Ответ по шаблону ошибки со статусом `502`. |
+| `circuit_breaker_open` (`backend`) | [Circuit Breaker](/configuration/block/circuit_breaker) отклонил запрос к backend. | Шаблон ошибки со статусом `503`. |
+| `beta_backend_token_request` (`backend`) | Не удалось получить токен для запроса к backend. | Ответ по шаблону ошибки со статусом `502`. |
+| `access_control` | Ошибка контроля доступа. | Ответ по шаблону ошибки со статусом `403`. |
+| `insufficient_permissions` (`access_control`) | У клиента нет необходимого разрешения. | Ответ по шаблону ошибки со статусом `403`. |
 
-### Endpoint error types
+### Ошибки маршрутов
 
-The following table documents error types that can be handled in `endpoint` blocks:
+Эти типы можно обрабатывать в блоках `endpoint`.
 
-| Type (and super types)                             | Description                                                                                             | Default handling                                                                                              |
-|:---------------------------------------------------|:--------------------------------------------------------------------------------------------------------|:--------------------------------------------------------------------------------------------------------------|
-| `backend`                                          | All catchable backend related errors.                                                                   | Send error template with status `502`.                                                                        |
-| `backend_openapi_validation` (`backend`)           | Backend request or response is invalid.                                                                 | Send error template with status code `400` for invalid backend request or `502` for invalid backend response. |
-| `backend_timeout` (`backend`)                      | A backend request timed out.                                                                            | Send error template with status `504`.                                                                        |
-| `backend_unhealthy` (`backend`)                    | A backend is unhealthy and will not send the request.                                                   | Send error template with status `502`.                                                                        |
-| `beta_backend_token_request` (`backend`)           | A token request for the backend has failed.                                                             | Send error template with status `502`.                                                                        |
-| `access_control`                                   | Access control related errors.                                                                          | Send error template with status `403`.                                                                        |
-| `backend_throttle_exceeded`                        | Backend throttle related errors.                                                                        | Send error template with status `429`.                                                                        |
-| `insufficient_permissions` (`access_control`)      | The permission required for the requested operation is not in the permissions granted to the requester. | Send error template with status `403`.                                                                        |
-| `endpoint`                                         | All catchable `endpoint` related errors.                                                                | Send error template with status `502`.                                                                        |
-| `sequence` (`endpoint`)                            | A `request` or `proxy` block request has been failed while depending on another one.                    | Send error template with status `502`.                                                                        |
-| `unexpected_status` (`endpoint`)                   | A `request` or `proxy` block response status code does not match the to `expected_status` list.         | Send error template with status `502`.                                                                        |
+| Тип и родительские типы | Описание | Обработка по умолчанию |
+|---|---|---|
+| `backend` | Все ошибки backend, которые можно перехватить. | Ответ по шаблону ошибки со статусом `502`. |
+| `backend_openapi_validation` (`backend`) | Запрос к backend или ответ от него не прошёл проверку OpenAPI. | Ответ по шаблону ошибки со статусом `400` для некорректного запроса или `502` для некорректного ответа. |
+| `backend_timeout` (`backend`) | Истекло время ожидания запроса к backend. | Ответ по шаблону ошибки со статусом `504`. |
+| `backend_unhealthy` (`backend`) | Backend не прошёл проверку доступности. Couper не отправляет ему запрос. | Ответ по шаблону ошибки со статусом `502`. |
+| `circuit_breaker_open` (`backend`) | [Circuit Breaker](/configuration/block/circuit_breaker) отклонил запрос к backend. | Шаблон ошибки со статусом `503`. |
+| `beta_backend_token_request` (`backend`) | Не удалось получить токен для запроса к backend. | Ответ по шаблону ошибки со статусом `502`. |
+| `access_control` | Ошибка контроля доступа. | Ответ по шаблону ошибки со статусом `403`. |
+| `backend_throttle_exceeded` | Превышен лимит запросов к backend. | Ответ по шаблону ошибки со статусом `429`. |
+| `insufficient_permissions` (`access_control`) | У клиента нет необходимого разрешения. | Ответ по шаблону ошибки со статусом `403`. |
+| `endpoint` | Все ошибки `endpoint`, которые можно перехватить. | Ответ по шаблону ошибки со статусом `502`. |
+| `sequence` (`endpoint`) | Запрос из блока `request` или `proxy` завершился ошибкой из-за сбоя запроса, от которого он зависел. | Ответ по шаблону ошибки со статусом `502`. |
+| `unexpected_status` (`endpoint`) | Статус ответа на `request` или `proxy` отсутствует в списке `expected_status`. | Ответ по шаблону ошибки со статусом `502`. |

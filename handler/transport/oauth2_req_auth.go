@@ -242,6 +242,9 @@ func (oa *OAuth2ReqAuth) RetryWithToken(req *http.Request, res *http.Response) (
 	ctx := req.Context()
 	if retries, ok := ctx.Value(request.TokenRequestRetries).(*uint8); !ok || *retries < *oa.config.Retries {
 		*retries++ // increase ptr value instead of context value
+		if res.Body != nil {
+			_ = res.Body.Close()
+		}
 		req.Header.Del("Authorization")
 		err := oa.GetToken(req)
 		return true, err

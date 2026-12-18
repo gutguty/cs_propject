@@ -16,7 +16,7 @@ var (
 
 // Backend represents the <Backend> object.
 type Backend struct {
-	CircuitBreaker         *BackendCircuitBreaker `hcl:"beta_circuit_breaker,block" docs:"Настраивает Circuit Breaker для backend."`
+	CircuitBreaker         *BackendCircuitBreaker `hcl:"beta_circuit_breaker,block" docs:"Настраивает [Circuit Breaker](/configuration/block/circuit_breaker) для backend."`
 	DisableCertValidation  bool                   `hcl:"disable_certificate_validation,optional" docs:"Disables the peer certificate validation. Must not be used in backend refinement."`
 	DisableConnectionReuse bool                   `hcl:"disable_connection_reuse,optional" docs:"Disables reusage of connections to the origin. Must not be used in backend refinement."`
 	Health                 *Health                `hcl:"beta_health,block" docs:"Configures a [health check](/configuration/block/health) (zero or one)."`

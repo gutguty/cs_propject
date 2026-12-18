@@ -16,12 +16,12 @@ Install via Docker (`docker pull coupergateway/couper`) or Homebrew (`brew insta
 - [Access Control](https://docs.couper.io/configuration/access-control): List of configurable access control layer blocks.
 - [Command Line Interface (CLI)](https://docs.couper.io/configuration/command-line): Configure Couper with cli arguments.
 - [Configuration File](https://docs.couper.io/configuration/configuration-file): Overview how to configure Couper with its configuration file.
-- [Errors](https://docs.couper.io/configuration/error-handling): Handling different error types.
 - [Expressions](https://docs.couper.io/configuration/expressions): Basic explanation of how to use hcl expressions.
 - [Functions](https://docs.couper.io/configuration/functions): Overview of usable function expressions
 - [Merge of Configuration File(s)](https://docs.couper.io/configuration/multiple-files): For more complex situations you can configure Couper with multiple files.
 - [Modifiers](https://docs.couper.io/configuration/modifiers): A set of `*_headers` attributes to manipulate HTTP header.
 - [Variables](https://docs.couper.io/configuration/variables): Powerful usage for different kinds of variables.
+- [Ошибки](https://docs.couper.io/configuration/error-handling): Обработка разных типов ошибок.
 
 ## Configuration Blocks
 
@@ -30,6 +30,7 @@ Install via Docker (`docker pull coupergateway/couper`) or Homebrew (`brew insta
 - [Backend](https://docs.couper.io/configuration/block/backend): The backend defines the connection pool with given origin for outgoing connections.
 - [Basic Auth](https://docs.couper.io/configuration/block/basic_auth)
 - [CORS](https://docs.couper.io/configuration/block/cors): The cors block configures the CORS (Cross-Origin Resource Sharing) behavior in Couper.
+- [Circuit Breaker](https://docs.couper.io/configuration/block/circuit_breaker)
 - [Client Certificate](https://docs.couper.io/configuration/block/client_certificate): The `client_certificate` block is part of its parent `tls` block. Enables mTLS configuration.
 - [Defaults](https://docs.couper.io/configuration/block/defaults): The defaults block lets you define default values.
 - [Definitions](https://docs.couper.io/configuration/block/definitions): Use the definitions block to define configurations you want to reuse. &#9888; access control is **always** defined in the definitions block.
@@ -64,6 +65,6 @@ Install via Docker (`docker pull coupergateway/couper`) or Homebrew (`brew insta
 ## Observation
 
 - [Health Check](https://docs.couper.io/observation/health): The health check will answer with status 200 OK on every port with the configured health_path setting or the COUPER_HEALTH_PATH environment variable. As soon as the gateway instance receives a SIGI...
-- [Metrics](https://docs.couper.io/observation/metrics): - Metrics - Prometheus - Grafana Dashboard - Preview - Developers Our metrics feature is beta for now. However, we want to provide some core metrics which can be directly collected from Couper.
+- [Метрики](https://docs.couper.io/observation/metrics): - Prometheus - Circuit Breaker - Панель Grafana - Предварительный просмотр - Для разработчиков Поддержка метрик находится на �...
 - [Logging](https://docs.couper.io/observation/logging)
 - [Tracing](https://docs.couper.io/observation/tracing): Our tracing feature is beta for now. Couper supports distributed tracing using OpenTelemetry and the W3C Trace Context standard.

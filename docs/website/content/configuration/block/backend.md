@@ -199,6 +199,10 @@ Backends can be defined in the [Definitions Block](/configuration/block/definiti
 {{< blocks >}}
 [
   {
+    "description": "Настраивает [Circuit Breaker](/configuration/block/circuit_breaker) для backend.",
+    "name": "beta_circuit_breaker"
+  },
+  {
     "description": "Configures a [health check](/configuration/block/health) (zero or one).",
     "name": "beta_health"
   },
