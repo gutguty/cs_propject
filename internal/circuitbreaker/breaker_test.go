@@ -302,6 +302,38 @@ func TestStartedRequestCannotBeCancelledOrCompletedTwice(t *testing.T) {
 	})
 }
 
+func TestSnapshotTracksStateDurationsAndFailures(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cb := newTestBreaker(t)
+		assertSnapshot := func(want Snapshot) {
+			t.Helper()
+			if got := cb.Snapshot(); got != want {
+				t.Fatalf("Ожидаемый снимок — %+v, фактический — %+v", want, got)
+			}
+		}
+		time.Sleep(2 * time.Second)
+		cb.Complete(requirePermit(t, cb), false)
+		cb.Complete(requirePermit(t, cb), true)
+		assertSnapshot(Snapshot{State: Closed, Failures: 1, ClosedFor: 2 * time.Second})
+		trip(t, cb)
+		time.Sleep(time.Minute)
+		assertSnapshot(Snapshot{State: Open, Failures: 4, Openings: 1, ClosedFor: 2 * time.Second, OpenFor: time.Minute})
+		failed, stale := requirePermit(t, cb), requirePermit(t, cb)
+		time.Sleep(3 * time.Second)
+		cb.Complete(failed, false)
+		cb.Complete(stale, false)
+		assertRejected(t, cb)
+		assertSnapshot(Snapshot{State: Open, Failures: 1, Openings: 2, ClosedFor: 2 * time.Second, OpenFor: time.Minute, HalfOpenFor: 3 * time.Second})
+		time.Sleep(time.Minute)
+		first := requirePermit(t, cb)
+		assertSnapshot(Snapshot{State: HalfOpen, Openings: 2, ClosedFor: 2 * time.Second, OpenFor: 2 * time.Minute, HalfOpenFor: 3 * time.Second})
+		cb.Complete(first, true)
+		cb.Complete(requirePermit(t, cb), true)
+		time.Sleep(time.Second)
+		assertSnapshot(Snapshot{State: Closed, Openings: 2, ClosedFor: 3 * time.Second, OpenFor: 2 * time.Minute, HalfOpenFor: 3 * time.Second})
+	})
+}
+
 func runConcurrently(operations ...func()) {
 	start := make(chan struct{})
 	var workers sync.WaitGroup

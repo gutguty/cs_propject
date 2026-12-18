@@ -165,7 +165,7 @@ func (b *Backend) RoundTrip(req *http.Request) (*http.Response, error) {
 	tconf.TTFBTimeout = tc.TTFBTimeout
 	tconf.Timeout = tc.Timeout
 
-	deadlineErr := b.withTimeout(outreq, &tconf)
+	b.withTimeout(outreq, &tconf)
 
 	outreq.URL.Host = tconf.Origin
 	outreq.URL.Scheme = tconf.Scheme
@@ -204,9 +204,9 @@ func (b *Backend) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	var beresp *http.Response
 	if b.openAPIValidator != nil {
-		beresp, err = b.openAPIValidate(outreq, &tconf, deadlineErr)
+		beresp, err = b.openAPIValidate(outreq)
 	} else {
-		beresp, err = b.innerRoundTrip(outreq, &tconf, deadlineErr)
+		beresp, err = b.innerRoundTrip(outreq)
 	}
 
 	if err != nil {
@@ -221,7 +221,11 @@ func (b *Backend) RoundTrip(req *http.Request) (*http.Response, error) {
 		return beresp, err
 	}
 
-	if retry, rerr := b.withRetryTokenRequest(outreq, beresp); rerr != nil {
+	retryReq := outreq
+	if originalReq != nil {
+		retryReq = outreq.WithContext(context.WithValue(originalReq.Context(), request.BackendParams, nil))
+	}
+	if retry, rerr := b.withRetryTokenRequest(retryReq, beresp); rerr != nil {
 		return beresp, errors.BetaBackendTokenRequest.Label(b.name).With(rerr)
 	} else if retry {
 		return b.RoundTrip(originalReq)
@@ -243,6 +247,9 @@ func (b *Backend) RoundTrip(req *http.Request) (*http.Response, error) {
 	// to the current beresp obj. Downstream response context evals reading their beresp variable values
 	// from this result.
 	evalCtx := eval.ContextFromRequest(outreq)
+	if b.circuitBreaker != nil {
+		backendVal = b.Value()
+	}
 	var bereqV, berespV cty.Value
 	var reqName string
 	evalCtx, reqName, bereqV, berespV = evalCtx.WithBeresp(beresp, backendVal)
@@ -265,13 +272,13 @@ func (b *Backend) RoundTrip(req *http.Request) (*http.Response, error) {
 	return beresp, err
 }
 
-func (b *Backend) openAPIValidate(req *http.Request, tc *Config, deadlineErr <-chan error) (*http.Response, error) {
+func (b *Backend) openAPIValidate(req *http.Request) (*http.Response, error) {
 	requestValidationInput, err := b.openAPIValidator.ValidateRequest(req)
 	if err != nil {
 		return nil, errors.BackendOpenapiValidation.Label(b.name).With(err)
 	}
 
-	beresp, err := b.innerRoundTrip(req, tc, deadlineErr)
+	beresp, err := b.innerRoundTrip(req)
 	if err != nil {
 		return nil, err
 	}
@@ -283,25 +290,20 @@ func (b *Backend) openAPIValidate(req *http.Request, tc *Config, deadlineErr <-c
 	return beresp, nil
 }
 
-func (b *Backend) innerRoundTrip(req *http.Request, tc *Config, deadlineErr <-chan error) (*http.Response, error) {
+func (b *Backend) innerRoundTrip(req *http.Request) (*http.Response, error) {
 	beresp, err := b.transport.RoundTrip(req)
-	if err == errCircuitBreakerRejected {
-		return nil, errCircuitBreakerRejected.Label(b.name)
+	if err == errors.CircuitBreakerOpen {
+		return nil, errors.CircuitBreakerOpen.Label(b.name)
 	}
 
 	if err != nil {
-		select {
-		case derr := <-deadlineErr:
-			if derr != nil {
-				return nil, derr
-			}
-		default:
-			if _, ok := err.(*errors.Error); ok {
-				return nil, err
-			}
-
-			return nil, errors.Backend.Label(b.name).With(err)
+		if backendTimedOut(req.Context()) {
+			return nil, context.Cause(req.Context())
 		}
+		if _, ok := err.(*errors.Error); ok {
+			return nil, err
+		}
+		return nil, errors.Backend.Label(b.name).With(err)
 	}
 
 	return beresp, nil
@@ -399,7 +401,7 @@ func (b *Backend) getAttribute(evalContext *hcl.EvalContext, name string, hclCon
 	return seetie.ValueToString(attrVal)
 }
 
-func (b *Backend) withTimeout(req *http.Request, conf *Config) <-chan error {
+func (b *Backend) withTimeout(req *http.Request, conf *Config) {
 	timeout := conf.Timeout
 	ws := false
 	if to, ok := req.Context().Value(request.WebsocketsTimeout).(time.Duration); ok {
@@ -407,12 +409,15 @@ func (b *Backend) withTimeout(req *http.Request, conf *Config) <-chan error {
 		ws = true
 	}
 
-	errCh := make(chan error, 1)
-	if timeout+conf.TTFBTimeout <= 0 {
-		return errCh
+	if timeout+conf.TTFBTimeout <= 0 && b.circuitBreaker == nil {
+		return
 	}
 
-	ctx, cancel := context.WithCancel(context.WithValue(req.Context(), request.ConnectTimeout, conf.ConnectTimeout))
+	ctx, cancel := context.WithCancelCause(context.WithValue(req.Context(), request.ConnectTimeout, conf.ConnectTimeout))
+	var body *circuitBreakerBody
+	if b.circuitBreaker != nil {
+		body = &circuitBreakerBody{ctx: ctx}
+	}
 
 	downstreamTrace := httptrace.ContextClientTrace(ctx) // e.g. log-timings
 
@@ -451,10 +456,19 @@ func (b *Backend) withTimeout(req *http.Request, conf *Config) <-chan error {
 		},
 	}
 
-	*req = *req.WithContext(httptrace.WithClientTrace(ctx, ctxTrace))
+	reqCtx := httptrace.WithClientTrace(ctx, ctxTrace)
+	if body != nil {
+		reqCtx = context.WithValue(reqCtx, circuitBreakerBodyKey{}, body)
+	}
+	*req = *req.WithContext(reqCtx)
 
-	go func(c context.Context, cancelFn func(), ec chan error) {
-		defer cancelFn()
+	go func() {
+		defer func() {
+			cancel(nil)
+			if body != nil {
+				body.finish(!backendTimedOut(ctx))
+			}
+		}()
 		deadline := make(<-chan time.Time)
 		if timeout > 0 {
 			deadlineTimer := time.NewTimer(timeout)
@@ -464,18 +478,15 @@ func (b *Backend) withTimeout(req *http.Request, conf *Config) <-chan error {
 		select {
 		case <-deadline:
 			if ws {
-				ec <- errors.BackendTimeout.Label(b.name).Message("websockets: deadline exceeded")
+				cancel(errors.BackendTimeout.Label(b.name).Message("websockets: deadline exceeded"))
 				return
 			}
-			ec <- errors.BackendTimeout.Label(b.name).Message("deadline exceeded")
-			return
+			cancel(errors.BackendTimeout.Label(b.name).Message("deadline exceeded"))
 		case <-ttfbTimeout:
-			ec <- errors.BackendTimeout.Label(b.name).Message("timeout awaiting response headers")
-		case <-c.Done():
-			return
+			cancel(errors.BackendTimeout.Label(b.name).Message("timeout awaiting response headers"))
+		case <-ctx.Done():
 		}
-	}(ctx, cancel, errCh)
-	return errCh
+	}()
 }
 
 func (b *Backend) evalTransport(httpCtx *hcl.EvalContext, params *hclsyntax.Body, req *http.Request) (*Config, error) {
@@ -590,6 +601,13 @@ func (b *Backend) Value() cty.Value {
 		"ttfb_timeout":    b.transportConfResult.TTFBTimeout.String(),
 		"timeout":         b.transportConfResult.Timeout.String(),
 	}
+	if b.circuitBreaker != nil {
+		snapshot := b.circuitBreaker.Snapshot()
+		result["circuit_breaker"] = map[string]interface{}{
+			"state":         snapshot.State.String(),
+			"failure_count": int64(snapshot.Failures),
+		}
+	}
 
 	if tokens != nil {
 		result["beta_tokens"] = tokens
@@ -599,6 +617,13 @@ func (b *Backend) Value() cty.Value {
 	}
 
 	return seetie.GoToValue(result)
+}
+
+func (b *Backend) CircuitBreakerSnapshot() (string, circuitbreaker.Snapshot, bool) {
+	if b.circuitBreaker == nil {
+		return b.name, circuitbreaker.Snapshot{}, false
+	}
+	return b.name, b.circuitBreaker.Snapshot(), true
 }
 
 // setUserAgent sets an empty one if none is present or empty

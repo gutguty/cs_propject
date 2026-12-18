@@ -53,6 +53,11 @@ type Config struct {
 
 // NewTransport creates the backend roundtripper for the given <*Config>.
 func NewTransport(conf *Config, log *logrus.Entry) http.RoundTripper {
+	dialer := &net.Dialer{KeepAlive: 60 * time.Second}
+	return newTransport(conf, log, dialer.DialContext)
+}
+
+func newTransport(conf *Config, log *logrus.Entry, dialContext func(context.Context, string, string) (net.Conn, error)) http.RoundTripper {
 	tlsConf := coupertls.DefaultTLSConfig()
 	if len(conf.Certificate) > 0 {
 		tlsConf.RootCAs.AppendCertsFromPEM(conf.Certificate)
@@ -72,10 +77,6 @@ func NewTransport(conf *Config, log *logrus.Entry) http.RoundTripper {
 
 	if conf.Origin != conf.Hostname {
 		tlsConf.ServerName = conf.Hostname
-	}
-
-	d := &net.Dialer{
-		KeepAlive: 60 * time.Second,
 	}
 
 	var proxyFunc func(req *http.Request) (*url.URL, error)
@@ -116,7 +117,7 @@ func NewTransport(conf *Config, log *logrus.Entry) http.RoundTripper {
 			defer cancel()
 		}
 
-		conn, cerr := d.DialContext(ctx, network, address)
+		conn, cerr := dialContext(ctx, network, address)
 		if cerr != nil {
 			host, port, _ := net.SplitHostPort(conf.Origin)
 			if port != "80" && port != "443" {

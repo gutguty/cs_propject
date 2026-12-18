@@ -24,8 +24,9 @@ var (
 	BackendTimeout                 = Definitions[20]
 	BetaBackendTokenRequest        = Definitions[21]
 	BackendUnhealthy               = Definitions[22]
-	Sequence                       = Definitions[24]
-	UnexpectedStatus               = Definitions[25]
+	CircuitBreakerOpen             = Definitions[23]
+	Sequence                       = Definitions[25]
+	UnexpectedStatus               = Definitions[26]
 )
 
 // typeDefinitions holds all related error definitions which are
@@ -58,6 +59,7 @@ var types = typeDefinitions{
 	"backend_timeout":                  BackendTimeout,
 	"beta_backend_token_request":       BetaBackendTokenRequest,
 	"backend_unhealthy":                BackendUnhealthy,
+	"circuit_breaker_open":             CircuitBreakerOpen,
 	"endpoint":                         Endpoint,
 	"sequence":                         Sequence,
 	"unexpected_status":                UnexpectedStatus,
@@ -72,4 +74,4 @@ func IsKnown(errorType string) bool {
 
 // SuperTypesMapsByContext holds maps for error super-types to sub-types
 // by a given context block type (e.g. api or endpoint).
-var SuperTypesMapsByContext = map[string]map[string][]string{"api": map[string][]string{"*": []string{"insufficient_permissions", "backend_openapi_validation", "backend_throttle_exceeded", "backend_timeout", "beta_backend_token_request", "backend_unhealthy"}, "access_control": []string{"insufficient_permissions"}, "backend": []string{"backend_openapi_validation", "backend_throttle_exceeded", "backend_timeout", "beta_backend_token_request", "backend_unhealthy"}}, "endpoint": map[string][]string{"*": []string{"insufficient_permissions", "backend_openapi_validation", "backend_throttle_exceeded", "backend_timeout", "beta_backend_token_request", "backend_unhealthy", "sequence", "unexpected_status"}, "access_control": []string{"insufficient_permissions"}, "backend": []string{"backend_openapi_validation", "backend_throttle_exceeded", "backend_timeout", "beta_backend_token_request", "backend_unhealthy"}, "endpoint": []string{"sequence", "unexpected_status"}}}
+var SuperTypesMapsByContext = map[string]map[string][]string{"api": map[string][]string{"*": []string{"insufficient_permissions", "backend_openapi_validation", "backend_throttle_exceeded", "backend_timeout", "beta_backend_token_request", "backend_unhealthy", "circuit_breaker_open"}, "access_control": []string{"insufficient_permissions"}, "backend": []string{"backend_openapi_validation", "backend_throttle_exceeded", "backend_timeout", "beta_backend_token_request", "backend_unhealthy", "circuit_breaker_open"}}, "endpoint": map[string][]string{"*": []string{"insufficient_permissions", "backend_openapi_validation", "backend_throttle_exceeded", "backend_timeout", "beta_backend_token_request", "backend_unhealthy", "circuit_breaker_open", "sequence", "unexpected_status"}, "access_control": []string{"insufficient_permissions"}, "backend": []string{"backend_openapi_validation", "backend_throttle_exceeded", "backend_timeout", "beta_backend_token_request", "backend_unhealthy", "circuit_breaker_open"}, "endpoint": []string{"sequence", "unexpected_status"}}}

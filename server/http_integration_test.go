@@ -225,7 +225,7 @@ func TestHTTPServer_BackendCircuitBreaker(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		if r.URL.Path == "/slow" {
+		if r.URL.Path == "/slow" || r.URL.Path == "/slow-headers" {
 			<-r.Context().Done()
 			return
 		}
@@ -255,11 +255,20 @@ server {
       backend = "slow"
     }
   }
+  endpoint "/slow-headers" {
+    proxy {
+      backend = "slow_headers"
+    }
+  }
 }
 definitions {
   backend "shared" {
     origin = %q
     set_response_status = 200
+    set_response_headers = {
+      "X-Breaker-State" = backend.circuit_breaker.state
+      "X-Breaker-Failures" = "${backend.circuit_breaker.failure_count}"
+    }
     beta_circuit_breaker {
       failure_threshold = 1
       error_codes = [503]
@@ -277,8 +286,17 @@ definitions {
       error_codes = []
     }
   }
+  backend "slow_headers" {
+    origin = %q
+    ttfb_timeout = "300ms"
+    timeout = "5s"
+    beta_circuit_breaker {
+      failure_threshold = 1
+      error_codes = []
+    }
+  }
 }
-`, upstream.URL, upstream.URL, upstream.URL)
+`, upstream.URL, upstream.URL, upstream.URL, upstream.URL)
 	baseURL := newCircuitBreakerTestGateway(t, cfg)
 
 	client := newClient()
@@ -293,15 +311,146 @@ definitions {
 		{"/other", http.StatusOK, 2},
 		{"/slow", http.StatusGatewayTimeout, 3},
 		{"/slow", http.StatusServiceUnavailable, 3},
+		{"/slow-headers", http.StatusGatewayTimeout, 4},
+		{"/slow-headers", http.StatusServiceUnavailable, 4},
 	} {
 		resp, err := client.Get(baseURL + step.path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
+		if step.path == "/first" && (resp.Header.Get("X-Breaker-State") != "open" || resp.Header.Get("X-Breaker-Failures") != "1") {
+			t.Errorf("После исходного HTTP 503 ожидаются состояние open и одна ошибка, получены %q и %q",
+				resp.Header.Get("X-Breaker-State"), resp.Header.Get("X-Breaker-Failures"))
+		}
 		if got := calls.Load(); resp.StatusCode != step.status || got != step.calls {
 			t.Fatalf("%s: ожидается HTTP %d и %d вызовов backend, получено HTTP %d и %d вызовов",
 				step.path, step.status, step.calls, resp.StatusCode, got)
+		}
+	}
+}
+
+func TestHTTPServer_BackendCircuitBreakerBodyTimeout(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Length", "100")
+		_, _ = io.WriteString(w, "partial")
+		_ = http.NewResponseController(w).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(upstream.Close)
+
+	baseURL := newCircuitBreakerTestGateway(t, fmt.Sprintf(`
+server {
+  endpoint "/stream" {
+    proxy {
+      backend = "stream"
+    }
+  }
+}
+definitions {
+  backend "stream" {
+    origin = %q
+    timeout = "500ms"
+    beta_circuit_breaker {
+      failure_threshold = 1
+      error_codes = []
+    }
+  }
+}
+`, upstream.URL))
+	client := newClient()
+	t.Cleanup(client.CloseIdleConnections)
+
+	resp, err := client.Get(baseURL + "/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "partial" || readErr == nil {
+		t.Fatalf("Ожидался частичный HTTP 200 и ошибка чтения, получены HTTP %d, тело %q и ошибка %v", resp.StatusCode, body, readErr)
+	}
+
+	resp, err = client.Get(baseURL + "/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if got := calls.Load(); resp.StatusCode != http.StatusServiceUnavailable || got != 1 {
+		t.Fatalf("После таймаута тела ожидается HTTP 503 без нового вызова backend, получены HTTP %d и %d вызовов", resp.StatusCode, got)
+	}
+}
+
+func TestHTTPServer_BackendCircuitBreakerFallback(t *testing.T) {
+	var primaryCalls, fallbackCalls atomic.Int32
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		primaryCalls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(primary.Close)
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fallbackCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"source":"reserve"}`)
+	}))
+	t.Cleanup(fallback.Close)
+
+	baseURL := newCircuitBreakerTestGateway(t, fmt.Sprintf(`
+server {
+  endpoint "/data" {
+    proxy {
+      backend = "primary"
+    }
+    error_handler "circuit_breaker_open" {
+      request "reserve" {
+        backend = "reserve"
+      }
+      response {
+        json_body = backend_responses.reserve.json_body
+      }
+    }
+  }
+}
+definitions {
+  backend "primary" {
+    origin = %q
+    beta_circuit_breaker {
+      failure_threshold = 2
+    }
+  }
+  backend "reserve" {
+    origin = %q
+  }
+}
+`, primary.URL, fallback.URL))
+
+	client := newClient()
+	t.Cleanup(client.CloseIdleConnections)
+	for i, want := range []struct {
+		status            int
+		primary, fallback int32
+	}{
+		{http.StatusServiceUnavailable, 1, 0},
+		{http.StatusServiceUnavailable, 2, 0},
+		{http.StatusOK, 2, 1},
+	} {
+		resp, err := client.Get(baseURL + "/data")
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != want.status || primaryCalls.Load() != want.primary || fallbackCalls.Load() != want.fallback {
+			t.Fatalf("Запрос №%d: ожидается HTTP %d и %d/%d вызовов, получено HTTP %d и %d/%d вызовов",
+				i+1, want.status, want.primary, want.fallback, resp.StatusCode, primaryCalls.Load(), fallbackCalls.Load())
+		}
+		if want.fallback != 0 && strings.TrimSpace(string(body)) != `{"source":"reserve"}` {
+			t.Fatalf("Ожидается ответ резервного backend, получено %s", body)
 		}
 	}
 }
@@ -420,7 +569,14 @@ func newCircuitBreakerTestGateway(t *testing.T, cfg string) string {
 	conf.Context = ctx
 	conf.Settings.DefaultPort = 0
 	conf.Settings.BindAddresses = map[string]string{"127.0.0.1:0": "tcp4"}
-	log, _ := logrustest.NewNullLogger()
+	log, hook := logrustest.NewNullLogger()
+	t.Cleanup(func() {
+		if t.Failed() {
+			for _, entry := range hook.AllEntries() {
+				t.Log(entry.Message, entry.Data)
+			}
+		}
+	})
 	logger := log.WithContext(ctx)
 	hosts, err := runtime.NewServerConfiguration(conf, logger, cache.New(logger, ctx.Done()))
 	if err != nil {
@@ -438,6 +594,13 @@ func newCircuitBreakerTestGateway(t *testing.T, cfg string) string {
 }
 
 func TestHTTPServer_ServeHTTP(t *testing.T) {
+	fixture, err := os.ReadFile("testdata/integration/server_error.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(fixture, []byte("\r\n")) {
+		t.Skip("requires an LF checkout of HTML fixtures; CRLF changes expected response bodies")
+	}
 	type testRequest struct {
 		method, url string
 	}

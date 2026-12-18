@@ -8,6 +8,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 
 	"github.com/coupergateway/couper/cache"
+	"github.com/coupergateway/couper/internal/circuitbreaker"
 	"github.com/coupergateway/couper/telemetry/instrumentation"
 	"github.com/coupergateway/couper/telemetry/provider"
 )
@@ -15,9 +16,13 @@ import (
 func newBackendsObserver(memStore *cache.MemoryStore) error {
 	bs := memStore.GetAllWithPrefix("backend_")
 	var backends []interface{ Value() cty.Value }
+	var breakers []circuitBreakerBackend
 	for _, b := range bs {
 		if backend, ok := b.(interface{ Value() cty.Value }); ok {
 			backends = append(backends, backend)
+		}
+		if backend, ok := b.(circuitBreakerBackend); ok {
+			breakers = append(breakers, backend)
 		}
 	}
 
@@ -28,7 +33,59 @@ func newBackendsObserver(memStore *cache.MemoryStore) error {
 		return backendsObserver(gauge, observer, backends)
 	}
 
-	_, err := meter.RegisterCallback(onObserverFn, gauge)
+	if _, err := meter.RegisterCallback(onObserverFn, gauge); err != nil {
+		return err
+	}
+	return registerCircuitBreakerObserver(meter, breakers)
+}
+
+type circuitBreakerBackend interface {
+	CircuitBreakerSnapshot() (string, circuitbreaker.Snapshot, bool)
+}
+
+func registerCircuitBreakerObserver(meter metric.Meter, backends []circuitBreakerBackend) error {
+	if len(backends) == 0 {
+		return nil
+	}
+	stateGauge, err := meter.Int64ObservableGauge(instrumentation.BackendCircuitBreakerState)
+	if err != nil {
+		return err
+	}
+	openings, err := meter.Int64ObservableCounter(instrumentation.BackendCircuitBreakerOpenings)
+	if err != nil {
+		return err
+	}
+	duration, err := meter.Float64ObservableCounter(instrumentation.BackendCircuitBreakerStateDuration, metric.WithUnit("s"))
+	if err != nil {
+		return err
+	}
+	_, err = meter.RegisterCallback(func(_ context.Context, observer metric.Observer) error {
+		for _, backend := range backends {
+			name, snapshot, enabled := backend.CircuitBreakerSnapshot()
+			if !enabled {
+				continue
+			}
+			backendName := attribute.String("backend_name", name)
+			observer.ObserveInt64(openings, int64(snapshot.Openings), metric.WithAttributes(backendName))
+			for _, entry := range []struct {
+				state   circuitbreaker.State
+				seconds float64
+			}{
+				{circuitbreaker.Closed, snapshot.ClosedFor.Seconds()},
+				{circuitbreaker.Open, snapshot.OpenFor.Seconds()},
+				{circuitbreaker.HalfOpen, snapshot.HalfOpenFor.Seconds()},
+			} {
+				var active int64
+				if snapshot.State == entry.state {
+					active = 1
+				}
+				attrs := metric.WithAttributes(backendName, attribute.String("state", entry.state.String()))
+				observer.ObserveInt64(stateGauge, active, attrs)
+				observer.ObserveFloat64(duration, entry.seconds, attrs)
+			}
+		}
+		return nil
+	}, stateGauge, openings, duration)
 	return err
 }
 

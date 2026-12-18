@@ -36,6 +36,7 @@ var Definitions = []*Error{
 	Backend.Kind("backend_timeout").Status(http.StatusGatewayTimeout),
 	Backend.Kind("beta_backend_token_request"),
 	Backend.Kind("backend_unhealthy"),
+	Backend.Kind("circuit_breaker_open").Status(http.StatusServiceUnavailable),
 
 	Endpoint,
 	Endpoint.Kind("sequence"),
